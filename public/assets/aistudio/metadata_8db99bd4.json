@@ -1,0 +1,6 @@
+{
+  "name": "Nexora – Schulorganisation",
+  "description": "Moderne Schulorganisations-Plattform für Stundenpläne, Benutzerverwaltung, digitales Klassenbuch, Fehlzeiten-Analysen und schulweite Kommunikation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
