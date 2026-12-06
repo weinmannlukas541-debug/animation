@@ -200,7 +200,7 @@ export async function renderMasterAudioMix(
   sfxBus.connect(masterCompressor);
 
   const voiceBus = ctx.createGain();
-  voiceBus.gain.setValueAtTime(options.voiceVolume, 0);
+  voiceBus.gain.setValueAtTime(options.voiceVolume * 1.25, 0);
   voiceBus.connect(masterCompressor);
 
   const noiseBuffer = createNoiseBuffer(ctx, 1.0);
@@ -338,10 +338,10 @@ export async function renderMasterAudioMix(
 
       musicDuckGain.gain.setValueAtTime(options.musicVolume, duckStart);
       musicDuckGain.gain.linearRampToValueAtTime(
-        options.musicVolume * 0.35,
+        options.musicVolume * 0.22,
         seg.voiceStartSec + 0.07
       );
-      musicDuckGain.gain.setValueAtTime(options.musicVolume * 0.35, duckHoldEnd);
+      musicDuckGain.gain.setValueAtTime(options.musicVolume * 0.22, duckHoldEnd);
       musicDuckGain.gain.linearRampToValueAtTime(options.musicVolume, duckRelease);
     }
   });

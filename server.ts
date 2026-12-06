@@ -376,27 +376,24 @@ async function generateBatchTts(
       try {
         return await generateBatchTts(scenes, voiceName, stylePrompt, "gemini-3.8-flash-tts", 1);
       } catch {
-        // Fall through to wait-and-retry if backup model is also throttled
+        // Fall through to short retry or clean client-side retry signal
       }
     }
 
-    // 2) Wait cleanly for Gemini's suggested retry window (up to 65s) once so Free Tier 3-RPM limits self-heal
-    if ((isRateLimit || isTransient) && attempt < 2) {
-      const waitMs =
-        retrySec > 0 && retrySec <= 65
-          ? Math.ceil(retrySec * 1000) + 1200
-          : isTransient
-          ? 2000
-          : 22000;
-      if (waitMs <= 67000) {
-        await new Promise((r) => setTimeout(r, waitMs));
-        return generateBatchTts(scenes, voiceName, stylePrompt, "gemini-3.8-flash-lite-tts", attempt + 1);
-      }
+    // 2) Only wait inline on the HTTP socket if delay is short (<= 5s); longer delays are handled by client auto-retry
+    if ((isTransient || (isRateLimit && retrySec > 0 && retrySec <= 5)) && attempt < 2) {
+      const waitMs = retrySec > 0 ? Math.ceil(retrySec * 1000) + 350 : 1200;
+      await new Promise((r) => setTimeout(r, waitMs));
+      return generateBatchTts(scenes, voiceName, stylePrompt, "gemini-3.8-flash-lite-tts", attempt + 1);
     }
 
     if (isRateLimit) {
-      const waitNote = retrySec > 0 ? ` Bitte in ca. ${Math.ceil(retrySec)} Sekunden erneut versuchen.` : "";
-      throw new Error(`API-Anfragelimit für die Sprachausgabe vorübergehend erreicht.${waitNote}`);
+      const safeWaitSec = retrySec > 0 ? Math.min(60, Math.ceil(retrySec) + 1) : 20;
+      const errObj = new Error(
+        `API-Anfragelimit für die Sprachausgabe vorübergehend erreicht. Automatischer Neuversuch in ${safeWaitSec}s.`
+      ) as Error & { retryAfterSec?: number };
+      errObj.retryAfterSec = safeWaitSec;
+      throw errObj;
     }
     throw err;
   }
@@ -523,11 +520,12 @@ async function startServer() {
       res.json({ clips });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Fehler bei der Sprachgenerierung.";
+      const retryAfterSec = (err as { retryAfterSec?: number })?.retryAfterSec;
       const status = msg.includes("API_KEY_INVALID") || msg.includes("403") ? 403 : msg.includes("429") || msg.includes("Anfragelimit") ? 429 : 500;
       if (status >= 500) {
         console.error("[TTS Error]", msg);
       }
-      res.status(status).json({ error: msg });
+      res.status(status).json({ error: msg, ...(retryAfterSec ? { retryAfterSec } : {}) });
     }
   });
 
