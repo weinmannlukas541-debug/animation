@@ -382,16 +382,27 @@ function encodeWavToMp3Buffer(wavBuf: Buffer): Promise<Buffer> {
       { stdio: ["pipe", "pipe", "ignore"] }
     );
     const chunks: Buffer[] = [];
+    let settled = false;
+    const finish = (buf: Buffer) => {
+      if (settled) return;
+      settled = true;
+      resolve(buf);
+    };
     proc.stdout.on("data", (d: Buffer) => chunks.push(d));
-    proc.on("error", () => resolve(wavBuf));
+    proc.stdin.on("error", () => {});
+    proc.on("error", () => finish(wavBuf));
     proc.on("close", (code) => {
       if (code === 0 && chunks.length > 0) {
-        resolve(Buffer.concat(chunks));
+        finish(Buffer.concat(chunks));
       } else {
-        resolve(wavBuf);
+        finish(wavBuf);
       }
     });
-    proc.stdin.end(wavBuf);
+    try {
+      proc.stdin.end(wavBuf);
+    } catch {
+      finish(wavBuf);
+    }
   });
 }
 
@@ -629,6 +640,7 @@ async function startServer() {
 
   // Non-blocking async job endpoints (prevent reverse-proxy 30s timeouts on cold TTS generation)
   app.post("/api/tts/commercial/start", async (req, res) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     const parsed = validateTtsRequest(req);
     if ("error" in parsed) {
       res.status(parsed.status).json({ status: "error", error: parsed.error });
@@ -671,6 +683,7 @@ async function startServer() {
   });
 
   app.get("/api/tts/commercial/status/:jobId", async (req, res) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     const job = await readTtsJob(req.params.jobId);
     if (!job) {
       res.status(404).json({ status: "error", error: "Sprach-Auftrag nicht gefunden." });
@@ -692,6 +705,7 @@ async function startServer() {
   });
 
   app.post("/api/tts/commercial", async (req, res) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     try {
       const parsed = validateTtsRequest(req);
       if ("error" in parsed) {
@@ -874,6 +888,19 @@ async function startServer() {
     }
   });
 
+  // Ensure /api/* always returns JSON even on unmatched endpoints or body-parser errors
+  app.use("/api", (err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (!err) {
+      next();
+      return;
+    }
+    const msg = err instanceof Error ? err.message : "Ungültige API-Anfrage.";
+    res.status(400).json({ status: "error", error: msg });
+  });
+  app.use("/api", (_req, res) => {
+    res.status(404).json({ status: "error", error: "API-Endpunkt nicht gefunden." });
+  });
+
   const httpServer = http.createServer(app);
   let viteServer: { close: () => Promise<void>; middlewares: express.RequestHandler } | null = null;
 
@@ -931,6 +958,9 @@ async function startServer() {
 
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
+  process.on("unhandledRejection", (reason) => {
+    console.error("[Unhandled Rejection]", reason);
+  });
 }
 
 startServer().catch((err) => {

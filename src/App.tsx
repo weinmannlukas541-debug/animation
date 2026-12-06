@@ -230,6 +230,7 @@ export default function App() {
             retryAfterSec?: number;
           };
         } catch {
+          console.warn(`[TTS non-JSON response] HTTP ${res.status}:`, raw.slice(0, 160));
           return {
             status: "error",
             error: `Serverantwort vorübergehend nicht lesbar (HTTP ${res.status}).`,
@@ -261,20 +262,24 @@ export default function App() {
             batches.length > 1 ? `Vertone Teil ${b + 1}/${batches.length} (${rangeLabel})…` : "Vertone Sprache…"
           );
 
+          const payload = JSON.stringify({
+            scenes: batch.map((s) => ({ id: s.id, text: s.voiceText })),
+            voiceName: voiceOption.id,
+            stylePrompt: voiceOption.stylePrompt,
+          });
+
           let attempt = 0;
           let clips: Array<{ sceneId: SceneId; audioBase64: string }> | null = null;
 
           while (attempt < 3) {
             if (reqId !== ttsRequestIdRef.current) return;
 
-            const startRes = await fetch("/api/tts/commercial/start", {
+            let startRes = await fetch("/api/tts/commercial/start", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                scenes: batch.map((s) => ({ id: s.id, text: s.voiceText })),
-                voiceName: voiceOption.id,
-                stylePrompt: voiceOption.stylePrompt,
-              }),
+              credentials: "same-origin",
+              cache: "no-store",
+              body: payload,
             });
 
             let result = await parseSafeJson(startRes);
@@ -287,7 +292,10 @@ export default function App() {
               for (let poll = 0; poll < 90; poll++) {
                 await new Promise((r) => setTimeout(r, 1200));
                 if (reqId !== ttsRequestIdRef.current) return;
-                const stRes = await fetch(`/api/tts/commercial/status/${encodeURIComponent(jobId)}`);
+                const stRes = await fetch(`/api/tts/commercial/status/${encodeURIComponent(jobId)}`, {
+                  credentials: "same-origin",
+                  cache: "no-store",
+                });
                 lastStatusHttp = stRes.status;
                 result = await parseSafeJson(stRes);
                 if (!stRes.ok && stRes.status >= 500 && consecutiveTransientPollErrors < 4) {
@@ -301,7 +309,26 @@ export default function App() {
               }
             }
 
-            if (result.status === "ready" && Array.isArray(result.clips)) {
+            // Fallback to direct endpoint if async route was unreachable (e.g. stale proxy/cache 404)
+            if (
+              (!result.clips || result.clips.length === 0) &&
+              (startRes.status === 404 || lastStatusHttp === 404)
+            ) {
+              startRes = await fetch("/api/tts/commercial", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                credentials: "same-origin",
+                cache: "no-store",
+                body: payload,
+              });
+              lastStatusHttp = startRes.status;
+              result = await parseSafeJson(startRes);
+              if (startRes.ok && Array.isArray(result.clips)) {
+                result.status = "ready";
+              }
+            }
+
+            if (Array.isArray(result.clips) && result.clips.length > 0 && result.status !== "error") {
               clips = result.clips;
               break;
             }
