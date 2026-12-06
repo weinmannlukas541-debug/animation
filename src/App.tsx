@@ -205,7 +205,7 @@ export default function App() {
     return decodeWavBase64(decoderCtx, audioBase64);
   }, []);
 
-  // Generate Gemini TTS voiceover in fast incremental batches (keeps each request <20s & auto-retries 429)
+  // Generate Gemini TTS voiceover via non-blocking async job endpoints (immune to 30s proxy timeouts)
   const generateVoiceover = useCallback(
     async (targetScenes: CommercialScene[], voiceId: VoiceOption["id"]) => {
       const cacheKey = `${voiceId}::${targetScenes.map((s) => s.voiceText.trim()).join("|")}`;
@@ -219,10 +219,28 @@ export default function App() {
         return;
       }
 
+      const parseSafeJson = async (res: Response) => {
+        const raw = await res.text();
+        try {
+          return JSON.parse(raw) as {
+            status?: string;
+            jobId?: string;
+            clips?: Array<{ sceneId: SceneId; audioBase64: string }>;
+            error?: string;
+            retryAfterSec?: number;
+          };
+        } catch {
+          return {
+            status: "error",
+            error: `Serverantwort vorübergehend nicht lesbar (HTTP ${res.status}).`,
+          };
+        }
+      };
+
       const reqId = ++ttsRequestIdRef.current;
       setTtsStatus("loading");
       setTtsError(null);
-      setTtsProgressNote("Lade Kapitel 1–7…");
+      setTtsProgressNote("Starte Sprachgenerierung…");
 
       try {
         const voiceOption = VOICE_OPTIONS.find((v) => v.id === voiceId) || VOICE_OPTIONS[0];
@@ -244,11 +262,12 @@ export default function App() {
           );
 
           let attempt = 0;
-          let batchData: { clips: Array<{ sceneId: SceneId; audioBase64: string }> } | null = null;
+          let clips: Array<{ sceneId: SceneId; audioBase64: string }> | null = null;
 
           while (attempt < 3) {
             if (reqId !== ttsRequestIdRef.current) return;
-            const res = await fetch("/api/tts/commercial", {
+
+            const startRes = await fetch("/api/tts/commercial/start", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
@@ -258,31 +277,61 @@ export default function App() {
               }),
             });
 
-            const data = await res.json();
-            if (res.ok) {
-              batchData = data;
+            let result = await parseSafeJson(startRes);
+            let lastStatusHttp = startRes.status;
+
+            // Poll fast status endpoint until job completes
+            if (startRes.ok && result.status === "pending" && result.jobId) {
+              const jobId = result.jobId;
+              let consecutiveTransientPollErrors = 0;
+              for (let poll = 0; poll < 90; poll++) {
+                await new Promise((r) => setTimeout(r, 1200));
+                if (reqId !== ttsRequestIdRef.current) return;
+                const stRes = await fetch(`/api/tts/commercial/status/${encodeURIComponent(jobId)}`);
+                lastStatusHttp = stRes.status;
+                result = await parseSafeJson(stRes);
+                if (!stRes.ok && stRes.status >= 500 && consecutiveTransientPollErrors < 4) {
+                  consecutiveTransientPollErrors++;
+                  continue;
+                }
+                consecutiveTransientPollErrors = 0;
+                if (result.status !== "pending") {
+                  break;
+                }
+              }
+            }
+
+            if (result.status === "ready" && Array.isArray(result.clips)) {
+              clips = result.clips;
               break;
             }
 
-            if (res.status === 429 && attempt < 2) {
-              const waitSec = Math.max(5, Math.min(45, Number(data.retryAfterSec) || 20));
+            if (
+              (result.retryAfterSec ||
+                startRes.status === 429 ||
+                startRes.status >= 500 ||
+                lastStatusHttp >= 500 ||
+                lastStatusHttp === 404) &&
+              attempt < 2
+            ) {
+              const waitSec = Math.max(4, Math.min(45, Number(result.retryAfterSec) || 12));
               for (let s = waitSec; s > 0; s--) {
                 if (reqId !== ttsRequestIdRef.current) return;
-                setTtsProgressNote(`Kurze Pause wegen API-Limit (${s} s)… ${rangeLabel}`);
+                setTtsProgressNote(`Kurze Pause wegen Server-Limit (${s} s)… ${rangeLabel}`);
                 await new Promise((r) => setTimeout(r, 1000));
               }
               attempt++;
               continue;
             }
 
-            throw new Error(data.error || "Sprachausgabe konnte nicht generiert werden.");
+            throw new Error(result.error || "Sprachausgabe konnte nicht generiert werden.");
           }
 
-          if (!batchData) {
+          if (!clips) {
             throw new Error("Sprachausgabe konnte nicht geladen werden.");
           }
 
-          for (const clip of batchData.clips) {
+          for (const clip of clips) {
             mergedDecoded[clip.sceneId] = await decodeClipSafe(clip.audioBase64);
           }
 

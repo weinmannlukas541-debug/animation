@@ -44,23 +44,84 @@ interface TtsClipResult {
 }
 
 // Cache & in-flight deduplication (memory + disk) so identical requests never burn extra quota across restarts
-const TTS_CACHE_DIR = path.join(os.tmpdir(), "schiller-tts-cache-v3");
+const TTS_CACHE_DIR = path.join(os.tmpdir(), "schiller-tts-cache-v4");
+const TTS_LEGACY_V3_DIR = path.join(os.tmpdir(), "schiller-tts-cache-v3");
+const TTS_JOBS_DIR = path.join(TTS_CACHE_DIR, "jobs");
 const ttsCache = new Map<string, TtsClipResult[]>();
 const ttsInFlight = new Map<string, Promise<TtsClipResult[]>>();
 
-function getTtsDiskCachePath(cacheKey: string): string {
-  const hash = crypto.createHash("sha256").update(cacheKey).digest("hex");
-  return path.join(TTS_CACHE_DIR, `${hash}.json`);
+interface TtsJobState {
+  status: "pending" | "ready" | "error";
+  clips?: TtsClipResult[];
+  error?: string;
+  retryAfterSec?: number;
+  createdAt: number;
+}
+const ttsJobs = new Map<string, TtsJobState>();
+
+function getSafeJobPath(jobId: string): string | null {
+  if (!/^[a-zA-Z0-9_-]{8,80}$/.test(jobId)) return null;
+  return path.join(TTS_JOBS_DIR, `${jobId}.json`);
 }
 
-async function readTtsCache(cacheKey: string): Promise<TtsClipResult[] | null> {
-  const mem = ttsCache.get(cacheKey);
-  if (mem) return mem;
+async function writeTtsJob(jobId: string, job: TtsJobState): Promise<void> {
+  ttsJobs.set(jobId, job);
+  const jobPath = getSafeJobPath(jobId);
+  if (!jobPath) return;
   try {
-    const raw = await fsp.readFile(getTtsDiskCachePath(cacheKey), "utf8");
+    await fsp.mkdir(TTS_JOBS_DIR, { recursive: true });
+    const tmpPath = `${jobPath}.tmp`;
+    await fsp.writeFile(tmpPath, JSON.stringify(job), "utf8");
+    await fsp.rename(tmpPath, jobPath);
+  } catch {
+    // Ignore disk write failure
+  }
+}
+
+async function readTtsJob(jobId: string): Promise<TtsJobState | null> {
+  const mem = ttsJobs.get(jobId);
+  if (mem) return mem;
+  const jobPath = getSafeJobPath(jobId);
+  if (!jobPath) return null;
+  try {
+    const raw = await fsp.readFile(jobPath, "utf8");
+    const parsed = JSON.parse(raw) as TtsJobState;
+    if (parsed && parsed.status) {
+      ttsJobs.set(jobId, parsed);
+      return parsed;
+    }
+  } catch {
+    // Not found
+  }
+  return null;
+}
+
+setInterval(() => {
+  const cutoff = Date.now() - 15 * 60 * 1000;
+  for (const [id, job] of ttsJobs.entries()) {
+    if (job.createdAt < cutoff) {
+      ttsJobs.delete(id);
+      const jobPath = getSafeJobPath(id);
+      if (jobPath) fsp.rm(jobPath, { force: true }).catch(() => {});
+    }
+  }
+}, 60 * 1000);
+
+function getTtsDiskCachePath(cacheKey: string, dir = TTS_CACHE_DIR): string {
+  const hash = crypto.createHash("sha256").update(cacheKey).digest("hex");
+  return path.join(dir, `${hash}.json`);
+}
+
+async function readTtsCache(cacheKey: string, dir = TTS_CACHE_DIR): Promise<TtsClipResult[] | null> {
+  if (dir === TTS_CACHE_DIR) {
+    const mem = ttsCache.get(cacheKey);
+    if (mem) return mem;
+  }
+  try {
+    const raw = await fsp.readFile(getTtsDiskCachePath(cacheKey, dir), "utf8");
     const parsed = JSON.parse(raw) as TtsClipResult[];
     if (Array.isArray(parsed) && parsed.length > 0) {
-      ttsCache.set(cacheKey, parsed);
+      if (dir === TTS_CACHE_DIR) ttsCache.set(cacheKey, parsed);
       return parsed;
     }
   } catch {
@@ -313,6 +374,43 @@ function splitWavByScenePauses(
   });
 }
 
+function encodeWavToMp3Buffer(wavBuf: Buffer): Promise<Buffer> {
+  return new Promise((resolve) => {
+    const proc = spawn(
+      "ffmpeg",
+      ["-y", "-f", "wav", "-i", "pipe:0", "-ac", "1", "-ar", "24000", "-b:a", "64k", "-f", "mp3", "pipe:1"],
+      { stdio: ["pipe", "pipe", "ignore"] }
+    );
+    const chunks: Buffer[] = [];
+    proc.stdout.on("data", (d: Buffer) => chunks.push(d));
+    proc.on("error", () => resolve(wavBuf));
+    proc.on("close", (code) => {
+      if (code === 0 && chunks.length > 0) {
+        resolve(Buffer.concat(chunks));
+      } else {
+        resolve(wavBuf);
+      }
+    });
+    proc.stdin.end(wavBuf);
+  });
+}
+
+async function compressClipsToMp3(clips: TtsClipResult[]): Promise<TtsClipResult[]> {
+  return Promise.all(
+    clips.map(async (c) => {
+      if (c.mimeType === "audio/mpeg") return c;
+      const wavBuf = Buffer.from(c.audioBase64, "base64");
+      const mp3Buf = await encodeWavToMp3Buffer(wavBuf);
+      const isMp3 = mp3Buf !== wavBuf && mp3Buf.length > 100 && mp3Buf.length < wavBuf.length;
+      return {
+        sceneId: c.sceneId,
+        mimeType: isMp3 ? "audio/mpeg" : "audio/wav",
+        audioBase64: mp3Buf.toString("base64"),
+      };
+    })
+  );
+}
+
 async function generateBatchTts(
   scenes: TtsSceneInput[],
   voiceName: string,
@@ -320,9 +418,18 @@ async function generateBatchTts(
   preferredModel = "gemini-3.8-flash-lite-tts",
   attempt = 0
 ): Promise<TtsClipResult[]> {
-  const batchKey = JSON.stringify({ model: "batch-v3", voiceName, stylePrompt, scenes });
+  const batchKey = JSON.stringify({ model: "batch-v4-mp3", voiceName, stylePrompt, scenes });
   const cached = await readTtsCache(batchKey);
   if (cached) return cached;
+
+  // Reuse pre-existing v3 WAV disk cache if available and compress to MP3 without calling Gemini
+  const legacyKey = JSON.stringify({ model: "batch-v3", voiceName, stylePrompt, scenes });
+  const legacyCached = await readTtsCache(legacyKey, TTS_LEGACY_V3_DIR);
+  if (legacyCached) {
+    const clips = await compressClipsToMp3(legacyCached);
+    await writeTtsCache(batchKey, clips);
+    return clips;
+  }
 
   const combinedScript = scenes.map((s) => s.text.trim()).join("\n...\n");
 
@@ -361,7 +468,8 @@ async function generateBatchTts(
 
   try {
     const wavBuffer = await runModel(preferredModel);
-    const clips = splitWavByScenePauses(wavBuffer, scenes);
+    const rawClips = splitWavByScenePauses(wavBuffer, scenes);
+    const clips = await compressClipsToMp3(rawClips);
     await writeTtsCache(batchKey, clips);
     return clips;
   } catch (err: unknown) {
@@ -456,67 +564,148 @@ async function startServer() {
     });
   });
 
+  function validateTtsRequest(req: express.Request):
+    | { error: string; status: number }
+    | { cleanScenes: TtsSceneInput[]; safeVoice: string; safeStyle: string; cacheKey: string } {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
+      return {
+        status: 400,
+        error: "Kein gültiger GEMINI_API_KEY konfiguriert. Bitte hinterlege deinen API-Key in den Einstellungen.",
+      };
+    }
+
+    const { scenes, voiceName, stylePrompt } = req.body as {
+      scenes?: TtsSceneInput[];
+      voiceName?: string;
+      stylePrompt?: string;
+    };
+
+    if (!Array.isArray(scenes) || scenes.length === 0 || scenes.length > 24) {
+      return { status: 400, error: "Ungültige Szenenliste für die Sprachgenerierung." };
+    }
+
+    const safeVoice = voiceName && ALLOWED_VOICES.has(voiceName) ? voiceName : "Charon";
+    const safeStyle =
+      typeof stylePrompt === "string" && stylePrompt.trim().length > 0
+        ? stylePrompt.trim().slice(0, 300)
+        : "Souveräne, warme deutsche Kino-Werbestimme, ruhig, präzise und modern betont, klare Sprechpausen.";
+
+    const cleanScenes = scenes.map((s) => ({
+      id: String(s.id || "").trim(),
+      text: String(s.text || "").trim().slice(0, 900),
+    }));
+
+    if (cleanScenes.some((s) => !s.id || !s.text)) {
+      return { status: 400, error: "Jede Szene benötigt eine ID und einen gesprochenen Text." };
+    }
+
+    const cacheKey = JSON.stringify({ v: 4, voice: safeVoice, style: safeStyle, scenes: cleanScenes });
+    return { cleanScenes, safeVoice, safeStyle, cacheKey };
+  }
+
+  function runOrJoinTts(
+    cleanScenes: TtsSceneInput[],
+    safeVoice: string,
+    safeStyle: string,
+    cacheKey: string
+  ): Promise<TtsClipResult[]> {
+    let pending = ttsInFlight.get(cacheKey);
+    if (!pending) {
+      pending = generateSingleCallTts(cleanScenes, safeVoice, safeStyle)
+        .then(async (clips) => {
+          await writeTtsCache(cacheKey, clips);
+          ttsInFlight.delete(cacheKey);
+          return clips;
+        })
+        .catch((err) => {
+          ttsInFlight.delete(cacheKey);
+          throw err;
+        });
+      ttsInFlight.set(cacheKey, pending);
+    }
+    return pending;
+  }
+
+  // Non-blocking async job endpoints (prevent reverse-proxy 30s timeouts on cold TTS generation)
+  app.post("/api/tts/commercial/start", async (req, res) => {
+    const parsed = validateTtsRequest(req);
+    if ("error" in parsed) {
+      res.status(parsed.status).json({ status: "error", error: parsed.error });
+      return;
+    }
+
+    const cached = await readTtsCache(parsed.cacheKey);
+    if (cached) {
+      res.json({ status: "ready", clips: cached, cached: true });
+      return;
+    }
+
+    const jobId = crypto.randomUUID();
+    const job: TtsJobState = { status: "pending", createdAt: Date.now() };
+    await writeTtsJob(jobId, job);
+
+    runOrJoinTts(parsed.cleanScenes, parsed.safeVoice, parsed.safeStyle, parsed.cacheKey)
+      .then(async (clips) => {
+        await writeTtsJob(jobId, {
+          status: "ready",
+          clips,
+          createdAt: job.createdAt,
+        });
+      })
+      .catch(async (err: unknown) => {
+        const msg = err instanceof Error ? err.message : "Fehler bei der Sprachgenerierung.";
+        const retryAfterSec = (err as { retryAfterSec?: number })?.retryAfterSec;
+        if (!retryAfterSec) {
+          console.error("[TTS Async Job Error]", msg);
+        }
+        await writeTtsJob(jobId, {
+          status: "error",
+          error: msg,
+          retryAfterSec,
+          createdAt: job.createdAt,
+        });
+      });
+
+    res.json({ status: "pending", jobId });
+  });
+
+  app.get("/api/tts/commercial/status/:jobId", async (req, res) => {
+    const job = await readTtsJob(req.params.jobId);
+    if (!job) {
+      res.status(404).json({ status: "error", error: "Sprach-Auftrag nicht gefunden." });
+      return;
+    }
+    if (job.status === "ready") {
+      res.json({ status: "ready", clips: job.clips });
+      return;
+    }
+    if (job.status === "error") {
+      res.json({
+        status: "error",
+        error: job.error || "Sprachausgabe fehlgeschlagen.",
+        ...(job.retryAfterSec ? { retryAfterSec: job.retryAfterSec } : {}),
+      });
+      return;
+    }
+    res.json({ status: "pending" });
+  });
+
   app.post("/api/tts/commercial", async (req, res) => {
     try {
-      const apiKey = process.env.GEMINI_API_KEY;
-      if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
-        res.status(400).json({
-          error: "Kein gültiger GEMINI_API_KEY konfiguriert. Bitte hinterlege deinen API-Key in den Einstellungen.",
-        });
+      const parsed = validateTtsRequest(req);
+      if ("error" in parsed) {
+        res.status(parsed.status).json({ error: parsed.error });
         return;
       }
 
-      const { scenes, voiceName, stylePrompt } = req.body as {
-        scenes?: TtsSceneInput[];
-        voiceName?: string;
-        stylePrompt?: string;
-      };
-
-      if (!Array.isArray(scenes) || scenes.length === 0 || scenes.length > 24) {
-        res.status(400).json({ error: "Ungültige Szenenliste für die Sprachgenerierung." });
-        return;
-      }
-
-      const safeVoice = voiceName && ALLOWED_VOICES.has(voiceName) ? voiceName : "Charon";
-      const safeStyle =
-        typeof stylePrompt === "string" && stylePrompt.trim().length > 0
-          ? stylePrompt.trim().slice(0, 300)
-          : "Souveräne, warme deutsche Kino-Werbestimme, ruhig, präzise und modern betont, klare Sprechpausen.";
-
-      const cleanScenes = scenes.map((s) => ({
-        id: String(s.id || "").trim(),
-        text: String(s.text || "").trim().slice(0, 900),
-      }));
-
-      if (cleanScenes.some((s) => !s.id || !s.text)) {
-        res.status(400).json({ error: "Jede Szene benötigt eine ID und einen gesprochenen Text." });
-        return;
-      }
-
-      const cacheKey = JSON.stringify({ v: 3, voice: safeVoice, style: safeStyle, scenes: cleanScenes });
-
-      const cached = await readTtsCache(cacheKey);
+      const cached = await readTtsCache(parsed.cacheKey);
       if (cached) {
         res.json({ clips: cached, cached: true });
         return;
       }
 
-      let pending = ttsInFlight.get(cacheKey);
-      if (!pending) {
-        pending = generateSingleCallTts(cleanScenes, safeVoice, safeStyle)
-          .then(async (clips) => {
-            await writeTtsCache(cacheKey, clips);
-            ttsInFlight.delete(cacheKey);
-            return clips;
-          })
-          .catch((err) => {
-            ttsInFlight.delete(cacheKey);
-            throw err;
-          });
-        ttsInFlight.set(cacheKey, pending);
-      }
-
-      const clips = await pending;
+      const clips = await runOrJoinTts(parsed.cleanScenes, parsed.safeVoice, parsed.safeStyle, parsed.cacheKey);
       res.json({ clips });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Fehler bei der Sprachgenerierung.";
